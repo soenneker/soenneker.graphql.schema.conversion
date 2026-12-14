@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using Soenneker.GraphQl.Schema.Conversion.Abstract;
 using Soenneker.Utils.PooledStringBuilders;
@@ -29,50 +29,61 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         ArgumentNullException.ThrowIfNull(introspectionDocument);
 
         JsonElement schema = GetSchema(introspectionDocument.RootElement);
-        var sections = new List<string>();
-
-        string? schemaDefinition = BuildSchemaDefinition(schema);
-
-        if (!string.IsNullOrWhiteSpace(schemaDefinition))
-            sections.Add(schemaDefinition);
-
-        if (TryGetArray(schema, "directives", out JsonElement directives))
+        var sb = new PooledStringBuilder(4096);
+        try
         {
-            foreach (JsonElement directive in directives.EnumerateArray())
+            AppendSchemaDefinition(ref sb, schema);
+            if (TryGetArray(schema, "directives", out JsonElement directives))
             {
-                if (ShouldSkipDirective(directive))
+                foreach (JsonElement directive in directives.EnumerateArray())
+                {
+                    if (!ShouldSkipDirective(directive))
+                        AppendDirective(ref sb, directive, includeDescriptions);
+                }
+            }
+
+            if (!TryGetArray(schema, "types", out JsonElement types))
+                throw new InvalidOperationException("The introspection schema did not contain a 'types' array.");
+
+            foreach (JsonElement type in types.EnumerateArray())
+            {
+                string? name = GetOptionalString(type, "name");
+                if (string.IsNullOrWhiteSpace(name) || name.StartsWith("__", StringComparison.Ordinal) ||
+                    name is "String" or "Boolean" or "Int" or "Float" or "ID")
                     continue;
 
-                sections.Add(BuildDirective(directive, includeDescriptions));
+                switch (GetRequiredString(type, "kind"))
+                {
+                    case "SCALAR":
+                        AppendScalar(ref sb, type, name, includeDescriptions);
+                        break;
+                    case "OBJECT":
+                        AppendObject(ref sb, type, name, includeDescriptions, "type ");
+                        break;
+                    case "INTERFACE":
+                        AppendObject(ref sb, type, name, includeDescriptions, "interface ");
+                        break;
+                    case "UNION":
+                        AppendUnion(ref sb, type, name, includeDescriptions);
+                        break;
+                    case "ENUM":
+                        AppendEnum(ref sb, type, name, includeDescriptions);
+                        break;
+                    case "INPUT_OBJECT":
+                        AppendInputObject(ref sb, type, name, includeDescriptions);
+                        break;
+                }
             }
+
+            if (sb.Length > 0)
+                sb.Append('\n');
+
+            return sb.ToString();
         }
-
-        if (!TryGetArray(schema, "types", out JsonElement types))
-            throw new InvalidOperationException("The introspection schema did not contain a 'types' array.");
-
-        foreach (JsonElement type in types.EnumerateArray())
+        finally
         {
-            if (ShouldSkipType(type))
-                continue;
-
-            string kind = GetRequiredString(type, "kind");
-
-            string definition = kind switch
-            {
-                "SCALAR" => BuildScalar(type, includeDescriptions),
-                "OBJECT" => BuildObject(type, includeDescriptions),
-                "INTERFACE" => BuildInterface(type, includeDescriptions),
-                "UNION" => BuildUnion(type, includeDescriptions),
-                "ENUM" => BuildEnum(type, includeDescriptions),
-                "INPUT_OBJECT" => BuildInputObject(type, includeDescriptions),
-                _ => string.Empty
-            };
-
-            if (!string.IsNullOrWhiteSpace(definition))
-                sections.Add(definition);
+            sb.Dispose();
         }
-
-        return sections.Count == 0 ? string.Empty : string.Join("\n\n", sections) + "\n";
     }
 
     private static JsonElement GetSchema(JsonElement root)
@@ -95,14 +106,14 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         throw new InvalidOperationException("Unable to locate the GraphQL introspection schema payload.");
     }
 
-    private static string? BuildSchemaDefinition(JsonElement schema)
+    private static void AppendSchemaDefinition(ref PooledStringBuilder sb, JsonElement schema)
     {
         string? queryType = GetNestedName(schema, "queryType");
         string? mutationType = GetNestedName(schema, "mutationType");
         string? subscriptionType = GetNestedName(schema, "subscriptionType");
 
         if (queryType is null && mutationType is null && subscriptionType is null)
-            return null;
+            return;
 
         bool useShorthand =
             queryType is "Query" &&
@@ -110,9 +121,7 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
             subscriptionType is null;
 
         if (useShorthand)
-            return null;
-
-        using var sb = new PooledStringBuilder();
+            return;
 
         sb.AppendLine("schema {");
 
@@ -135,269 +144,168 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         }
 
         sb.Append('}');
-        return sb.ToString();
     }
 
-    private static string BuildDirective(JsonElement directive, bool includeDescriptions)
+    private static void AppendDirective(ref PooledStringBuilder sb, JsonElement directive, bool includeDescriptions)
     {
-        var sb = new PooledStringBuilder();
+        if (sb.Length > 0)
+            sb.Append("\n\n");
 
-        try
+        AppendDescription(ref sb, directive, includeDescriptions);
+
+        string name = GetRequiredString(directive, "name");
+        sb.Append("directive @");
+        sb.Append(name);
+
+        if (TryGetArray(directive, "args", out JsonElement args) && args.GetArrayLength() > 0)
         {
-            AppendDescription(ref sb, GetOptionalString(directive, "description"), includeDescriptions);
-
-            string name = GetRequiredString(directive, "name");
-            sb.Append("directive @");
-            sb.Append(name);
-
-            if (TryGetArray(directive, "args", out JsonElement args) && args.GetArrayLength() > 0)
-            {
-                sb.Append('(');
-                AppendInputValues(ref sb, args.EnumerateArray());
-                sb.Append(')');
-            }
-
-            if (GetOptionalBoolean(directive, "isRepeatable") == true)
-                sb.Append(" repeatable");
-
-            if (TryGetArray(directive, "locations", out JsonElement locations) && locations.GetArrayLength() > 0)
-            {
-                sb.Append(" on ");
-                sb.Append(string.Join(" | ", locations.EnumerateArray().Select(static location => location.GetString()).Where(static value => !string.IsNullOrWhiteSpace(value))!));
-            }
-
-            return sb.ToString();
+            sb.Append('(');
+            AppendInputValues(ref sb, args.EnumerateArray());
+            sb.Append(')');
         }
-        finally
+
+        if (GetOptionalBoolean(directive, "isRepeatable") == true)
+            sb.Append(" repeatable");
+
+        if (TryGetArray(directive, "locations", out JsonElement locations) && locations.GetArrayLength() > 0)
         {
-            sb.Dispose();
-        }
-    }
-
-    private static string BuildScalar(JsonElement type, bool includeDescriptions)
-    {
-        var sb = new PooledStringBuilder();
-
-        try
-        {
-            AppendDescription(ref sb, GetOptionalString(type, "description"), includeDescriptions);
-
-            string name = GetRequiredString(type, "name");
-            sb.Append("scalar ");
-            sb.Append(name);
-
-            string? specifiedByUrl = GetOptionalString(type, "specifiedByURL");
-
-            if (!string.IsNullOrWhiteSpace(specifiedByUrl))
+            sb.Append(" on ");
+            bool first = true;
+            foreach (JsonElement location in locations.EnumerateArray())
             {
-                sb.Append(" @specifiedBy(url: ");
-                sb.Append(ToGraphQlString(specifiedByUrl));
-                sb.Append(')');
+                string? value = location.GetString();
+                if (string.IsNullOrWhiteSpace(value))
+                    continue;
+                if (!first)
+                    sb.Append(" | ");
+                sb.Append(value);
+                first = false;
             }
-
-            return sb.ToString();
-        }
-        finally
-        {
-            sb.Dispose();
         }
     }
 
-    private static string BuildObject(JsonElement type, bool includeDescriptions)
+    private static void AppendScalar(ref PooledStringBuilder sb, JsonElement type, string name, bool includeDescriptions)
     {
-        var sb = new PooledStringBuilder();
+        if (sb.Length > 0)
+            sb.Append("\n\n");
 
-        try
+        AppendDescription(ref sb, type, includeDescriptions);
+
+        sb.Append("scalar ");
+        sb.Append(name);
+
+        string? specifiedByUrl = GetOptionalString(type, "specifiedByURL");
+
+        if (!string.IsNullOrWhiteSpace(specifiedByUrl))
         {
-            AppendDescription(ref sb, GetOptionalString(type, "description"), includeDescriptions);
-
-            string name = GetRequiredString(type, "name");
-            sb.Append("type ");
-            sb.Append(name);
-
-            string implementsClause = BuildImplementsClause(type);
-
-            if (!string.IsNullOrWhiteSpace(implementsClause))
-            {
-                sb.Append(' ');
-                sb.Append(implementsClause);
-            }
-
-            sb.AppendLine(" {");
-
-            if (TryGetArray(type, "fields", out JsonElement fields))
-            {
-                foreach (JsonElement field in fields.EnumerateArray())
-                {
-                    AppendDescription(ref sb, GetOptionalString(field, "description"), includeDescriptions, 1);
-                    sb.Append("  ");
-                    AppendField(ref sb, field);
-                    sb.AppendLine();
-                }
-            }
-
-            sb.Append('}');
-            return sb.ToString();
-        }
-        finally
-        {
-            sb.Dispose();
+            sb.Append(" @specifiedBy(url: ");
+            AppendGraphQlString(ref sb, specifiedByUrl);
+            sb.Append(')');
         }
     }
 
-    private static string BuildInterface(JsonElement type, bool includeDescriptions)
+    private static void AppendObject(ref PooledStringBuilder sb, JsonElement type, string name, bool includeDescriptions, string keyword)
     {
-        var sb = new PooledStringBuilder();
+        if (sb.Length > 0)
+            sb.Append("\n\n");
 
-        try
+        AppendDescription(ref sb, type, includeDescriptions);
+
+        sb.Append(keyword);
+        sb.Append(name);
+
+        if (TryGetArray(type, "interfaces", out JsonElement interfaces))
+            AppendTypeNames(ref sb, interfaces, " implements ", " & ", distinct: true);
+
+        sb.AppendLine(" {");
+
+        if (TryGetArray(type, "fields", out JsonElement fields))
         {
-            AppendDescription(ref sb, GetOptionalString(type, "description"), includeDescriptions);
-
-            string name = GetRequiredString(type, "name");
-            sb.Append("interface ");
-            sb.Append(name);
-
-            string implementsClause = BuildImplementsClause(type);
-
-            if (!string.IsNullOrWhiteSpace(implementsClause))
+            foreach (JsonElement field in fields.EnumerateArray())
             {
-                sb.Append(' ');
-                sb.Append(implementsClause);
+                AppendDescription(ref sb, field, includeDescriptions, 1);
+                sb.Append("  ");
+                AppendField(ref sb, field);
+                sb.AppendLine();
             }
-
-            sb.AppendLine(" {");
-
-            if (TryGetArray(type, "fields", out JsonElement fields))
-            {
-                foreach (JsonElement field in fields.EnumerateArray())
-                {
-                    AppendDescription(ref sb, GetOptionalString(field, "description"), includeDescriptions, 1);
-                    sb.Append("  ");
-                    AppendField(ref sb, field);
-                    sb.AppendLine();
-                }
-            }
-
-            sb.Append('}');
-            return sb.ToString();
         }
-        finally
-        {
-            sb.Dispose();
-        }
+
+        sb.Append('}');
     }
 
-    private static string BuildUnion(JsonElement type, bool includeDescriptions)
+    private static void AppendUnion(ref PooledStringBuilder sb, JsonElement type, string name, bool includeDescriptions)
     {
-        var sb = new PooledStringBuilder();
+        if (sb.Length > 0)
+            sb.Append("\n\n");
 
-        try
-        {
-            AppendDescription(ref sb, GetOptionalString(type, "description"), includeDescriptions);
+        AppendDescription(ref sb, type, includeDescriptions);
 
-            string name = GetRequiredString(type, "name");
-            sb.Append("union ");
-            sb.Append(name);
+        sb.Append("union ");
+        sb.Append(name);
 
-            if (TryGetArray(type, "possibleTypes", out JsonElement possibleTypes))
-            {
-                string[] names = possibleTypes.EnumerateArray()
-                                              .Select(static typeRef => GetTypeReferenceName(typeRef))
-                                              .Where(static value => !string.IsNullOrWhiteSpace(value))
-                                              .Cast<string>()
-                                              .ToArray();
-
-                if (names.Length > 0)
-                {
-                    sb.Append(" = ");
-                    sb.Append(string.Join(" | ", names));
-                }
-            }
-
-            return sb.ToString();
-        }
-        finally
-        {
-            sb.Dispose();
-        }
+        if (TryGetArray(type, "possibleTypes", out JsonElement possibleTypes))
+            AppendTypeNames(ref sb, possibleTypes, " = ", " | ", distinct: false);
     }
 
-    private static string BuildEnum(JsonElement type, bool includeDescriptions)
+    private static void AppendEnum(ref PooledStringBuilder sb, JsonElement type, string name, bool includeDescriptions)
     {
-        var sb = new PooledStringBuilder();
+        if (sb.Length > 0)
+            sb.Append("\n\n");
 
-        try
+        AppendDescription(ref sb, type, includeDescriptions);
+
+        sb.Append("enum ");
+        sb.Append(name);
+        sb.AppendLine(" {");
+
+        if (TryGetArray(type, "enumValues", out JsonElement enumValues))
         {
-            AppendDescription(ref sb, GetOptionalString(type, "description"), includeDescriptions);
-
-            string name = GetRequiredString(type, "name");
-            sb.Append("enum ");
-            sb.Append(name);
-            sb.AppendLine(" {");
-
-            if (TryGetArray(type, "enumValues", out JsonElement enumValues))
+            foreach (JsonElement enumValue in enumValues.EnumerateArray())
             {
-                foreach (JsonElement enumValue in enumValues.EnumerateArray())
-                {
-                    AppendDescription(ref sb, GetOptionalString(enumValue, "description"), includeDescriptions, 1);
+                AppendDescription(ref sb, enumValue, includeDescriptions, 1);
 
-                    sb.Append("  ");
-                    sb.Append(GetRequiredString(enumValue, "name"));
-                    AppendDeprecatedDirective(ref sb, enumValue);
-                    sb.AppendLine();
-                }
+                sb.Append("  ");
+                sb.Append(GetRequiredString(enumValue, "name"));
+                AppendDeprecatedDirective(ref sb, enumValue);
+                sb.AppendLine();
             }
+        }
 
-            sb.Append('}');
-            return sb.ToString();
-        }
-        finally
-        {
-            sb.Dispose();
-        }
+        sb.Append('}');
     }
 
-    private static string BuildInputObject(JsonElement type, bool includeDescriptions)
+    private static void AppendInputObject(ref PooledStringBuilder sb, JsonElement type, string name, bool includeDescriptions)
     {
-        var sb = new PooledStringBuilder();
+        if (sb.Length > 0)
+            sb.Append("\n\n");
 
-        try
+        AppendDescription(ref sb, type, includeDescriptions);
+
+        sb.Append("input ");
+        sb.Append(name);
+
+        if (GetOptionalBoolean(type, "isOneOf") == true)
+            sb.Append(" @oneOf");
+
+        sb.AppendLine(" {");
+
+        if (TryGetArray(type, "inputFields", out JsonElement inputFields))
         {
-            AppendDescription(ref sb, GetOptionalString(type, "description"), includeDescriptions);
-
-            string name = GetRequiredString(type, "name");
-            sb.Append("input ");
-            sb.Append(name);
-
-            if (GetOptionalBoolean(type, "isOneOf") == true)
-                sb.Append(" @oneOf");
-
-            sb.AppendLine(" {");
-
-            if (TryGetArray(type, "inputFields", out JsonElement inputFields))
+            foreach (JsonElement inputField in inputFields.EnumerateArray())
             {
-                foreach (JsonElement inputField in inputFields.EnumerateArray())
-                {
-                    AppendDescription(ref sb, GetOptionalString(inputField, "description"), includeDescriptions, 1);
-                    sb.Append("  ");
-                    AppendInputValue(ref sb, inputField);
-                    sb.AppendLine();
-                }
+                AppendDescription(ref sb, inputField, includeDescriptions, 1);
+                sb.Append("  ");
+                AppendInputValue(ref sb, inputField);
+                sb.AppendLine();
             }
+        }
 
-            sb.Append('}');
-            return sb.ToString();
-        }
-        finally
-        {
-            sb.Dispose();
-        }
+        sb.Append('}');
     }
 
     private static void AppendField(ref PooledStringBuilder sb, JsonElement field)
     {
         string name = GetRequiredString(field, "name");
-        string type = FormatTypeReference(field.GetProperty("type"));
         sb.Append(name);
 
         if (TryGetArray(field, "args", out JsonElement args) && args.GetArrayLength() > 0)
@@ -408,7 +316,7 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         }
 
         sb.Append(": ");
-        sb.Append(type);
+        AppendTypeReference(ref sb, field.GetProperty("type"));
         AppendDeprecatedDirective(ref sb, field);
     }
 
@@ -416,7 +324,7 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
     {
         sb.Append(GetRequiredString(inputValue, "name"));
         sb.Append(": ");
-        sb.Append(FormatTypeReference(inputValue.GetProperty("type")));
+        AppendTypeReference(ref sb, inputValue.GetProperty("type"));
 
         string? defaultValue = GetOptionalString(inputValue, "defaultValue");
         if (!string.IsNullOrWhiteSpace(defaultValue))
@@ -440,19 +348,20 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         }
     }
 
-    private static string BuildImplementsClause(JsonElement type)
+    private static void AppendTypeNames(ref PooledStringBuilder sb, JsonElement types, string prefix, string separator, bool distinct)
     {
-        if (!TryGetArray(type, "interfaces", out JsonElement interfaces) || interfaces.GetArrayLength() == 0)
-            return string.Empty;
+        HashSet<string>? seen = distinct && types.GetArrayLength() > 1 ? new HashSet<string>(StringComparer.Ordinal) : null;
+        bool first = true;
+        foreach (JsonElement type in types.EnumerateArray())
+        {
+            string? name = GetTypeReferenceName(type);
+            if (string.IsNullOrWhiteSpace(name) || (seen is not null && !seen.Add(name)))
+                continue;
 
-        string[] names = interfaces.EnumerateArray()
-                                   .Select(static typeRef => GetTypeReferenceName(typeRef))
-                                   .Where(static value => !string.IsNullOrWhiteSpace(value))
-                                   .Cast<string>()
-                                   .Distinct(StringComparer.Ordinal)
-                                   .ToArray();
-
-        return names.Length == 0 ? string.Empty : $"implements {string.Join(" & ", names)}";
+            sb.Append(first ? prefix : separator);
+            sb.Append(name);
+            first = false;
+        }
     }
 
     private static void AppendDeprecatedDirective(ref PooledStringBuilder sb, JsonElement element)
@@ -469,20 +378,28 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         }
 
         sb.Append(" @deprecated(reason: ");
-        sb.Append(ToGraphQlString(reason));
+        AppendGraphQlString(ref sb, reason);
         sb.Append(')');
     }
 
-    private static string FormatTypeReference(JsonElement typeRef)
+    private static void AppendTypeReference(ref PooledStringBuilder sb, JsonElement typeRef)
     {
-        string kind = GetRequiredString(typeRef, "kind");
+        if (typeRef.ValueKind != JsonValueKind.Object || !typeRef.TryGetProperty("kind"u8, out JsonElement kind) || kind.ValueKind != JsonValueKind.String)
+            throw new InvalidOperationException("The introspection payload was missing the required string property 'kind'.");
 
-        return kind switch
+        if (kind.ValueEquals("NON_NULL"u8))
         {
-            "NON_NULL" => $"{FormatTypeReference(typeRef.GetProperty("ofType"))}!",
-            "LIST" => $"[{FormatTypeReference(typeRef.GetProperty("ofType"))}]",
-            _ => GetTypeReferenceName(typeRef) ?? throw new InvalidOperationException("The GraphQL type reference did not contain a name.")
-        };
+            AppendTypeReference(ref sb, typeRef.GetProperty("ofType"u8));
+            sb.Append('!');
+        }
+        else if (kind.ValueEquals("LIST"u8))
+        {
+            sb.Append('[');
+            AppendTypeReference(ref sb, typeRef.GetProperty("ofType"u8));
+            sb.Append(']');
+        }
+        else
+            sb.Append(GetTypeReferenceName(typeRef) ?? throw new InvalidOperationException("The GraphQL type reference did not contain a name."));
     }
 
     private static string? GetTypeReferenceName(JsonElement typeRef)
@@ -499,42 +416,49 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         return null;
     }
 
-    private static void AppendDescription(ref PooledStringBuilder sb, string? description, bool includeDescriptions, int indentLevel = 0)
+    private static void AppendDescription(ref PooledStringBuilder sb, JsonElement element, bool includeDescriptions, int indentLevel = 0)
     {
-        if (!includeDescriptions || description.IsNullOrWhiteSpace())
+        if (!includeDescriptions)
             return;
 
-        string indent = new(' ', indentLevel * 2);
-        string normalized = description.Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\r", "\n", StringComparison.Ordinal);
+        string? description = GetOptionalString(element, "description");
+        if (string.IsNullOrWhiteSpace(description))
+            return;
 
+        string indent = indentLevel == 0 ? string.Empty : "  ";
         sb.Append(indent);
         sb.AppendLine("\"\"\"");
 
-        foreach (string line in normalized.Split('\n'))
+        ReadOnlySpan<char> remaining = description;
+        while (true)
         {
             sb.Append(indent);
-            sb.AppendLine(EscapeBlockString(line));
+            int split = remaining.IndexOfAny('\r', '\n');
+            ReadOnlySpan<char> line = split < 0 ? remaining : remaining[..split];
+            int quote;
+            while ((quote = line.IndexOf("\"\"\"")) >= 0)
+            {
+                sb.Append(line[..quote]);
+                sb.Append("\\\"\"\"");
+                line = line[(quote + 3)..];
+            }
+
+            sb.Append(line);
+            sb.AppendLine();
+            if (split < 0)
+                break;
+            remaining = remaining[(split + (remaining[split..].StartsWith("\r\n") ? 2 : 1))..];
         }
 
         sb.Append(indent);
         sb.AppendLine("\"\"\"");
     }
 
-    private static string EscapeBlockString(string value) => value.Replace("\"\"\"", "\\\"\"\"", StringComparison.Ordinal);
-
-    private static string ToGraphQlString(string value) => "\"" + JsonEncodedText.Encode(value).ToString() + "\"";
-
-    private static bool ShouldSkipType(JsonElement type)
+    private static void AppendGraphQlString(ref PooledStringBuilder sb, string value)
     {
-        string? name = GetOptionalString(type, "name");
-
-        if (string.IsNullOrWhiteSpace(name))
-            return true;
-
-        if (name.StartsWith("__", StringComparison.Ordinal))
-            return true;
-
-        return name is "String" or "Boolean" or "Int" or "Float" or "ID";
+        sb.Append('"');
+        sb.Append(JavaScriptEncoder.Default.Encode(value));
+        sb.Append('"');
     }
 
     private static bool ShouldSkipDirective(JsonElement directive)
