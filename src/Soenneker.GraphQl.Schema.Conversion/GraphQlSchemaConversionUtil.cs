@@ -33,7 +33,7 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         try
         {
             AppendSchemaDefinition(ref sb, schema);
-            if (TryGetArray(schema, "directives", out JsonElement directives))
+            if (TryGetArray(schema, "directives"u8, out JsonElement directives))
             {
                 foreach (JsonElement directive in directives.EnumerateArray())
                 {
@@ -42,37 +42,31 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
                 }
             }
 
-            if (!TryGetArray(schema, "types", out JsonElement types))
+            if (!TryGetArray(schema, "types"u8, out JsonElement types))
                 throw new InvalidOperationException("The introspection schema did not contain a 'types' array.");
 
             foreach (JsonElement type in types.EnumerateArray())
             {
-                string? name = GetOptionalString(type, "name");
+                string? name = GetOptionalString(type, "name"u8);
                 if (string.IsNullOrWhiteSpace(name) || name.StartsWith("__", StringComparison.Ordinal) ||
                     name is "String" or "Boolean" or "Int" or "Float" or "ID")
                     continue;
 
-                switch (GetRequiredString(type, "kind"))
-                {
-                    case "SCALAR":
-                        AppendScalar(ref sb, type, name, includeDescriptions);
-                        break;
-                    case "OBJECT":
-                        AppendObject(ref sb, type, name, includeDescriptions, "type ");
-                        break;
-                    case "INTERFACE":
-                        AppendObject(ref sb, type, name, includeDescriptions, "interface ");
-                        break;
-                    case "UNION":
-                        AppendUnion(ref sb, type, name, includeDescriptions);
-                        break;
-                    case "ENUM":
-                        AppendEnum(ref sb, type, name, includeDescriptions);
-                        break;
-                    case "INPUT_OBJECT":
-                        AppendInputObject(ref sb, type, name, includeDescriptions);
-                        break;
-                }
+                if (!type.TryGetProperty("kind"u8, out JsonElement kind) || kind.ValueKind != JsonValueKind.String)
+                    throw new InvalidOperationException("The introspection payload was missing the required string property 'kind'.");
+
+                if (kind.ValueEquals("SCALAR"u8))
+                    AppendScalar(ref sb, type, name, includeDescriptions);
+                else if (kind.ValueEquals("OBJECT"u8))
+                    AppendObject(ref sb, type, name, includeDescriptions, "type ");
+                else if (kind.ValueEquals("INTERFACE"u8))
+                    AppendObject(ref sb, type, name, includeDescriptions, "interface ");
+                else if (kind.ValueEquals("UNION"u8))
+                    AppendUnion(ref sb, type, name, includeDescriptions);
+                else if (kind.ValueEquals("ENUM"u8))
+                    AppendEnum(ref sb, type, name, includeDescriptions);
+                else if (kind.ValueEquals("INPUT_OBJECT"u8))
+                    AppendInputObject(ref sb, type, name, includeDescriptions);
             }
 
             if (sb.Length > 0)
@@ -91,16 +85,16 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         if (root.ValueKind != JsonValueKind.Object)
             throw new InvalidOperationException("The introspection payload root must be a JSON object.");
 
-        if (root.TryGetProperty("data", out JsonElement data) && data.ValueKind == JsonValueKind.Object &&
-            data.TryGetProperty("__schema", out JsonElement schemaFromData))
+        if (root.TryGetProperty("data"u8, out JsonElement data) && data.ValueKind == JsonValueKind.Object &&
+            data.TryGetProperty("__schema"u8, out JsonElement schemaFromData))
         {
             return schemaFromData;
         }
 
-        if (root.TryGetProperty("__schema", out JsonElement schema))
+        if (root.TryGetProperty("__schema"u8, out JsonElement schema))
             return schema;
 
-        if (root.TryGetProperty("types", out _))
+        if (root.TryGetProperty("types"u8, out _))
             return root;
 
         throw new InvalidOperationException("Unable to locate the GraphQL introspection schema payload.");
@@ -108,9 +102,9 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
 
     private static void AppendSchemaDefinition(ref PooledStringBuilder sb, JsonElement schema)
     {
-        string? queryType = GetNestedName(schema, "queryType");
-        string? mutationType = GetNestedName(schema, "mutationType");
-        string? subscriptionType = GetNestedName(schema, "subscriptionType");
+        string? queryType = GetNestedName(schema, "queryType"u8);
+        string? mutationType = GetNestedName(schema, "mutationType"u8);
+        string? subscriptionType = GetNestedName(schema, "subscriptionType"u8);
 
         if (queryType is null && mutationType is null && subscriptionType is null)
             return;
@@ -153,21 +147,21 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
 
         AppendDescription(ref sb, directive, includeDescriptions);
 
-        string name = GetRequiredString(directive, "name");
+        string name = GetRequiredName(directive);
         sb.Append("directive @");
         sb.Append(name);
 
-        if (TryGetArray(directive, "args", out JsonElement args) && args.GetArrayLength() > 0)
+        if (TryGetArray(directive, "args"u8, out JsonElement args) && args.GetArrayLength() > 0)
         {
             sb.Append('(');
             AppendInputValues(ref sb, args.EnumerateArray());
             sb.Append(')');
         }
 
-        if (GetOptionalBoolean(directive, "isRepeatable") == true)
+        if (GetOptionalBoolean(directive, "isRepeatable"u8) == true)
             sb.Append(" repeatable");
 
-        if (TryGetArray(directive, "locations", out JsonElement locations) && locations.GetArrayLength() > 0)
+        if (TryGetArray(directive, "locations"u8, out JsonElement locations) && locations.GetArrayLength() > 0)
         {
             sb.Append(" on ");
             bool first = true;
@@ -194,7 +188,7 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         sb.Append("scalar ");
         sb.Append(name);
 
-        string? specifiedByUrl = GetOptionalString(type, "specifiedByURL");
+        string? specifiedByUrl = GetOptionalString(type, "specifiedByURL"u8);
 
         if (!string.IsNullOrWhiteSpace(specifiedByUrl))
         {
@@ -214,12 +208,12 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         sb.Append(keyword);
         sb.Append(name);
 
-        if (TryGetArray(type, "interfaces", out JsonElement interfaces))
+        if (TryGetArray(type, "interfaces"u8, out JsonElement interfaces))
             AppendTypeNames(ref sb, interfaces, " implements ", " & ", distinct: true);
 
         sb.AppendLine(" {");
 
-        if (TryGetArray(type, "fields", out JsonElement fields))
+        if (TryGetArray(type, "fields"u8, out JsonElement fields))
         {
             foreach (JsonElement field in fields.EnumerateArray())
             {
@@ -243,7 +237,7 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         sb.Append("union ");
         sb.Append(name);
 
-        if (TryGetArray(type, "possibleTypes", out JsonElement possibleTypes))
+        if (TryGetArray(type, "possibleTypes"u8, out JsonElement possibleTypes))
             AppendTypeNames(ref sb, possibleTypes, " = ", " | ", distinct: false);
     }
 
@@ -258,14 +252,14 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         sb.Append(name);
         sb.AppendLine(" {");
 
-        if (TryGetArray(type, "enumValues", out JsonElement enumValues))
+        if (TryGetArray(type, "enumValues"u8, out JsonElement enumValues))
         {
             foreach (JsonElement enumValue in enumValues.EnumerateArray())
             {
                 AppendDescription(ref sb, enumValue, includeDescriptions, 1);
 
                 sb.Append("  ");
-                sb.Append(GetRequiredString(enumValue, "name"));
+                sb.Append(GetRequiredName(enumValue));
                 AppendDeprecatedDirective(ref sb, enumValue);
                 sb.AppendLine();
             }
@@ -284,12 +278,12 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         sb.Append("input ");
         sb.Append(name);
 
-        if (GetOptionalBoolean(type, "isOneOf") == true)
+        if (GetOptionalBoolean(type, "isOneOf"u8) == true)
             sb.Append(" @oneOf");
 
         sb.AppendLine(" {");
 
-        if (TryGetArray(type, "inputFields", out JsonElement inputFields))
+        if (TryGetArray(type, "inputFields"u8, out JsonElement inputFields))
         {
             foreach (JsonElement inputField in inputFields.EnumerateArray())
             {
@@ -305,10 +299,10 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
 
     private static void AppendField(ref PooledStringBuilder sb, JsonElement field)
     {
-        string name = GetRequiredString(field, "name");
+        string name = GetRequiredName(field);
         sb.Append(name);
 
-        if (TryGetArray(field, "args", out JsonElement args) && args.GetArrayLength() > 0)
+        if (TryGetArray(field, "args"u8, out JsonElement args) && args.GetArrayLength() > 0)
         {
             sb.Append('(');
             AppendInputValues(ref sb, args.EnumerateArray());
@@ -316,17 +310,17 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         }
 
         sb.Append(": ");
-        AppendTypeReference(ref sb, field.GetProperty("type"));
+        AppendTypeReference(ref sb, field.GetProperty("type"u8));
         AppendDeprecatedDirective(ref sb, field);
     }
 
     private static void AppendInputValue(ref PooledStringBuilder sb, JsonElement inputValue)
     {
-        sb.Append(GetRequiredString(inputValue, "name"));
+        sb.Append(GetRequiredName(inputValue));
         sb.Append(": ");
-        AppendTypeReference(ref sb, inputValue.GetProperty("type"));
+        AppendTypeReference(ref sb, inputValue.GetProperty("type"u8));
 
-        string? defaultValue = GetOptionalString(inputValue, "defaultValue");
+        string? defaultValue = GetOptionalString(inputValue, "defaultValue"u8);
         if (!string.IsNullOrWhiteSpace(defaultValue))
         {
             sb.Append(" = ");
@@ -366,10 +360,10 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
 
     private static void AppendDeprecatedDirective(ref PooledStringBuilder sb, JsonElement element)
     {
-        if (GetOptionalBoolean(element, "isDeprecated") != true)
+        if (GetOptionalBoolean(element, "isDeprecated"u8) != true)
             return;
 
-        string? reason = GetOptionalString(element, "deprecationReason");
+        string? reason = GetOptionalString(element, "deprecationReason"u8);
 
         if (reason.IsNullOrWhiteSpace() || reason == "No longer supported")
         {
@@ -407,10 +401,10 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         if (typeRef.ValueKind != JsonValueKind.Object)
             return null;
 
-        if (typeRef.TryGetProperty("name", out JsonElement name) && name.ValueKind == JsonValueKind.String)
+        if (typeRef.TryGetProperty("name"u8, out JsonElement name) && name.ValueKind == JsonValueKind.String)
             return name.GetString();
 
-        if (typeRef.TryGetProperty("ofType", out JsonElement ofType))
+        if (typeRef.TryGetProperty("ofType"u8, out JsonElement ofType))
             return GetTypeReferenceName(ofType);
 
         return null;
@@ -421,7 +415,7 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         if (!includeDescriptions)
             return;
 
-        string? description = GetOptionalString(element, "description");
+        string? description = GetOptionalString(element, "description"u8);
         if (string.IsNullOrWhiteSpace(description))
             return;
 
@@ -463,12 +457,12 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
 
     private static bool ShouldSkipDirective(JsonElement directive)
     {
-        string? name = GetOptionalString(directive, "name");
+        string? name = GetOptionalString(directive, "name"u8);
 
         return name is "skip" or "include" or "deprecated" or "specifiedBy" or "oneOf";
     }
 
-    private static bool TryGetArray(JsonElement element, string propertyName, out JsonElement array)
+    private static bool TryGetArray(JsonElement element, ReadOnlySpan<byte> propertyName, out JsonElement array)
     {
         if (element.ValueKind == JsonValueKind.Object &&
             element.TryGetProperty(propertyName, out array) &&
@@ -481,19 +475,11 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         return false;
     }
 
-    private static string GetRequiredString(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind == JsonValueKind.Object &&
-            element.TryGetProperty(propertyName, out JsonElement value) &&
-            value.ValueKind == JsonValueKind.String)
-        {
-            return value.GetString()!;
-        }
+    private static string GetRequiredName(JsonElement element) =>
+        GetOptionalString(element, "name"u8) ??
+        throw new InvalidOperationException("The introspection payload was missing the required string property 'name'.");
 
-        throw new InvalidOperationException($"The introspection payload was missing the required string property '{propertyName}'.");
-    }
-
-    private static string? GetOptionalString(JsonElement element, string propertyName)
+    private static string? GetOptionalString(JsonElement element, ReadOnlySpan<byte> propertyName)
     {
         if (element.ValueKind == JsonValueKind.Object &&
             element.TryGetProperty(propertyName, out JsonElement value) &&
@@ -505,7 +491,7 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         return null;
     }
 
-    private static bool? GetOptionalBoolean(JsonElement element, string propertyName)
+    private static bool? GetOptionalBoolean(JsonElement element, ReadOnlySpan<byte> propertyName)
     {
         if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(propertyName, out JsonElement value))
             return null;
@@ -518,13 +504,13 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         };
     }
 
-    private static string? GetNestedName(JsonElement element, string propertyName)
+    private static string? GetNestedName(JsonElement element, ReadOnlySpan<byte> propertyName)
     {
         if (element.ValueKind == JsonValueKind.Object &&
             element.TryGetProperty(propertyName, out JsonElement nested) &&
             nested.ValueKind == JsonValueKind.Object)
         {
-            return GetOptionalString(nested, "name");
+            return GetOptionalString(nested, "name"u8);
         }
 
         return null;
