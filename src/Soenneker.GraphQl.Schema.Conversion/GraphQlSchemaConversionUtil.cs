@@ -37,8 +37,9 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
             {
                 foreach (JsonElement directive in directives.EnumerateArray())
                 {
-                    if (!ShouldSkipDirective(directive))
-                        AppendDirective(ref sb, directive, includeDescriptions);
+                    string name = GetRequiredName(directive);
+                    if (name is not ("skip" or "include" or "deprecated" or "specifiedBy" or "oneOf"))
+                        AppendDirective(ref sb, directive, name, includeDescriptions);
                 }
             }
 
@@ -140,14 +141,13 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         sb.Append('}');
     }
 
-    private static void AppendDirective(ref PooledStringBuilder sb, JsonElement directive, bool includeDescriptions)
+    private static void AppendDirective(ref PooledStringBuilder sb, JsonElement directive, string name, bool includeDescriptions)
     {
         if (sb.Length > 0)
             sb.Append("\n\n");
 
         AppendDescription(ref sb, directive, includeDescriptions);
 
-        string name = GetRequiredName(directive);
         sb.Append("directive @");
         sb.Append(name);
 
@@ -402,7 +402,14 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
             return null;
 
         if (typeRef.TryGetProperty("name"u8, out JsonElement name) && name.ValueKind == JsonValueKind.String)
+        {
+            if (name.ValueEquals("ID"u8))
+                return "ID";
+            if (name.ValueEquals("String"u8))
+                return "String";
+
             return name.GetString();
+        }
 
         if (typeRef.TryGetProperty("ofType"u8, out JsonElement ofType))
             return GetTypeReferenceName(ofType);
@@ -453,13 +460,6 @@ public sealed class GraphQlSchemaConversionUtil : IGraphQlSchemaConversionUtil
         sb.Append('"');
         sb.Append(JavaScriptEncoder.Default.Encode(value));
         sb.Append('"');
-    }
-
-    private static bool ShouldSkipDirective(JsonElement directive)
-    {
-        string? name = GetOptionalString(directive, "name"u8);
-
-        return name is "skip" or "include" or "deprecated" or "specifiedBy" or "oneOf";
     }
 
     private static bool TryGetArray(JsonElement element, ReadOnlySpan<byte> propertyName, out JsonElement array)
